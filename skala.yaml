@@ -3,7 +3,8 @@ Description: >
   Novatrix scaling layer (v47 as code). Stack name: novatrix46-skala.
   Application Load Balancer in two public subnets, a launch template that starts
   identical WordPress servers, an Auto Scaling group over two Availability Zones and a
-  target tracking policy on average CPU. Needs the network and data stacks.
+  target tracking policy on average CPU. v48: every server runs the CloudWatch agent
+  (memory, disk and Apache logs). Needs the network and data stacks.
 
 Parameters:
   Prefix:
@@ -90,6 +91,9 @@ Resources:
           - Effect: Allow
             Principal: {Service: ec2.amazonaws.com}
             Action: sts:AssumeRole
+      # v48: lets the CloudWatch agent send metrics and logs and read its config
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy
       Policies:
         - PolicyName: read-wordpress-secrets
           PolicyDocument:
@@ -105,9 +109,61 @@ Resources:
     Properties:
       Roles: [!Ref AsgRole]
 
+  # v48: the CloudWatch agent configuration (agent-config.json) in Parameter Store.
+  # The name must start with AmazonCloudWatch- so the managed policy may read it.
+  AgentConfig:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub AmazonCloudWatch-${Prefix}
+      Type: String
+      Description: CloudWatch agent configuration for the Novatrix web servers
+      Value: !Sub |
+        {
+          "agent": {"metrics_collection_interval": 60, "run_as_user": "root"},
+          "metrics": {
+            "namespace": "CWAgent",
+            "append_dimensions": {
+              "AutoScalingGroupName": "${!aws:AutoScalingGroupName}",
+              "InstanceId": "${!aws:InstanceId}"
+            },
+            "aggregation_dimensions": [["AutoScalingGroupName"]],
+            "metrics_collected": {
+              "mem": {"measurement": ["mem_used_percent"]},
+              "disk": {"measurement": ["used_percent"], "resources": ["/"]}
+            }
+          },
+          "logs": {
+            "logs_collected": {
+              "files": {
+                "collect_list": [
+                  {"file_path": "/var/log/httpd/access_log",
+                   "log_group_name": "/${Prefix}/httpd/access", "log_stream_name": "{instance_id}"},
+                  {"file_path": "/var/log/httpd/error_log",
+                   "log_group_name": "/${Prefix}/httpd/error", "log_stream_name": "{instance_id}"}
+                ]
+              }
+            }
+          }
+        }
+
+  # v48: the log groups are created here so they get a retention, 14 days
+  AccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /${Prefix}/httpd/access
+      RetentionInDays: 14
+  ErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /${Prefix}/httpd/error
+      RetentionInDays: 14
+
   # Every new server is started from this template and configures itself
   LaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
+    DependsOn: [AccessLogGroup, ErrorLogGroup]
     Properties:
       LaunchTemplateName: !Sub ${Prefix}-web-lt
       LaunchTemplateData:
@@ -175,6 +231,11 @@ Resources:
 
               chown -R apache:apache /var/www/html
               systemctl enable --now php-fpm httpd
+
+              # v48: CloudWatch agent, memory, disk and the Apache logs
+              dnf install -y amazon-cloudwatch-agent
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config \
+                -m ec2 -s -c ssm:${AgentConfig}
             - EfsId: !ImportValue {"Fn::Sub": "${Prefix}-efs-id"}
               DbHost: !ImportValue {"Fn::Sub": "${Prefix}-db-endpoint"}
               DbSecretArn: !ImportValue {"Fn::Sub": "${Prefix}-db-secret-arn"}
@@ -183,6 +244,13 @@ Resources:
   # servers that fail the load balancer health check
   AutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
+    # v48: a new launch template version replaces the servers one at a time,
+    # and two servers stay in service the whole time
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 2
+        MaxBatchSize: 1
+        PauseTime: PT6M
     Properties:
       AutoScalingGroupName: !Sub ${Prefix}-asg
       LaunchTemplate:
@@ -218,3 +286,14 @@ Outputs:
     Value: !Sub "http://${LoadBalancer.DNSName}"
   AutoScalingGroupName:
     Value: !Ref AutoScalingGroup
+    Export: {Name: !Sub "${Prefix}-asg-name"}
+  # v48: read by the monitoring stack
+  AlbDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+    Export: {Name: !Sub "${Prefix}-alb-dns"}
+  AlbFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export: {Name: !Sub "${Prefix}-alb-fullname"}
+  TargetGroupFullName:
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export: {Name: !Sub "${Prefix}-tg-fullname"}

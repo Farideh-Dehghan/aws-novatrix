@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Novatrix monitoring layer (v48 as code). Stack name: novatrix46-overvakning.
+  Alarm topic with a mail subscription, alarms on CPU, memory, disk, unhealthy servers,
+  5xx errors and site availability, a dashboard, and the serverless site check
+  (Lambda + EventBridge). Needs the network, data and scaling stacks.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: novatrix46
+    AllowedPattern: "[a-z][a-z0-9-]*"
+    Description: Same prefix as the other stacks
+  AlarmEmail:
+    Type: String
+    Description: Where the alarms are sent. Given at deploy, never stored in the repo. Confirm the mail from AWS.
+
+Resources:
+  # ---------- Alarm topic ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${Prefix}-larm
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------- Alarms on the whole group, not on single servers ----------
+  # CPU: the scaling policy aims at 50 %, above 70 % for 5 minutes means it is not keeping up
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-cpu-hog
+      AlarmDescription: Average CPU in the web group is high, check scaling and Activity
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - {Name: AutoScalingGroupName, Value: !ImportValue {"Fn::Sub": "${Prefix}-asg-name"}}
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Memory from the CloudWatch agent: a t3.micro has 1 GiB, above 80 % risks swapping
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-minne-hogt
+      AlarmDescription: Average memory use in the web group is above 80 percent
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions:
+        - {Name: AutoScalingGroupName, Value: !ImportValue {"Fn::Sub": "${Prefix}-asg-name"}}
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Disk from the CloudWatch agent: the root disk is 8 GB, warn in time at 80 %
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-disk-full
+      AlarmDescription: The root disk on a web server is more than 80 percent full
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions:
+        - {Name: AutoScalingGroupName, Value: !ImportValue {"Fn::Sub": "${Prefix}-asg-name"}}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Servers that fail the load balancer health check
+  UnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-ohalsosam-server
+      AlarmDescription: At least one server fails the health check on /wp-login.php
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !ImportValue {"Fn::Sub": "${Prefix}-alb-fullname"}}
+        - {Name: TargetGroup, Value: !ImportValue {"Fn::Sub": "${Prefix}-tg-fullname"}}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Server errors seen by the load balancer
+  Error5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-5xx-fel
+      AlarmDescription: More than 10 server errors (5xx) in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - {Name: LoadBalancer, Value: !ImportValue {"Fn::Sub": "${Prefix}-alb-fullname"}}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # The site as a visitor sees it, from the Lambda below. Missing data counts as down.
+  SiteDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-sajten-nere
+      AlarmDescription: The site check could not load wp-login.php through the load balancer
+      Namespace: Novatrix/SiteCheck
+      MetricName: Available
+      Dimensions:
+        - {Name: Site, Value: !Ref Prefix}
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------- Serverless site check (cloud native) ----------
+  SiteCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: put-sitecheck-metrics
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: {StringEquals: {"cloudwatch:namespace": "Novatrix/SiteCheck"}}
+
+  SiteCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-sajtkoll
+      RetentionInDays: 14
+
+  # sajtkoll.py from the starter, inline
+  SiteCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SiteCheckLogGroup
+    Properties:
+      FunctionName: !Sub ${Prefix}-sajtkoll
+      Description: Loads the site like a visitor and sends Available and ResponseTimeMs
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 20
+      MemorySize: 128
+      Role: !GetAtt SiteCheckRole.Arn
+      Environment:
+        Variables:
+          SITE_URL: !Sub
+            - "http://${Dns}"
+            - Dns: !ImportValue {"Fn::Sub": "${Prefix}-alb-dns"}
+          SITE_NAME: !Ref Prefix
+      Code:
+        ZipFile: |
+          import os
+          import time
+          import urllib.request
+
+          import boto3
+
+          cloudwatch = boto3.client("cloudwatch")
+
+
+          def lambda_handler(event, context):
+              url = os.environ["SITE_URL"] + "/wp-login.php"
+              start = time.time()
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as answer:
+                      ok = 1 if answer.status == 200 else 0
+              except Exception as error:
+                  print("Check failed:", error)
+                  ok = 0
+              ms = (time.time() - start) * 1000
+              site = [{"Name": "Site", "Value": os.environ["SITE_NAME"]}]
+              cloudwatch.put_metric_data(Namespace="Novatrix/SiteCheck", MetricData=[
+                  {"MetricName": "Available", "Dimensions": site, "Value": ok, "Unit": "Count"},
+                  {"MetricName": "ResponseTimeMs", "Dimensions": site, "Value": ms, "Unit": "Milliseconds"},
+              ])
+              print(f"{url} ok={ok} {ms:.0f} ms")
+              return {"ok": ok, "ms": round(ms)}
+
+  # Runs the check every five minutes
+  SiteCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Prefix}-sajtkoll-schema
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - {Id: sajtkoll, Arn: !GetAtt SiteCheckFunction.Arn}
+
+  SiteCheckPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SiteCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SiteCheckSchedule.Arn
+
+  # ---------- One dashboard for the whole solution ----------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${Prefix}-oversikt
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+               "properties": {"title": "CPU, medel i gruppen (%)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+                 "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${Asg}"]],
+                 "annotations": {"horizontal": [{"label": "Larm", "value": 70}]}}},
+              {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+               "properties": {"title": "Minne och disk, CloudWatch-agenten (%)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+                 "metrics": [["CWAgent", "mem_used_percent", "AutoScalingGroupName", "${Asg}"],
+                             ["CWAgent", "disk_used_percent", "AutoScalingGroupName", "${Asg}"]],
+                 "annotations": {"horizontal": [{"label": "Larm", "value": 80}]}}},
+              {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+               "properties": {"title": "Servrar i gruppen och friska servrar", "region": "${AWS::Region}", "period": 60,
+                 "metrics": [["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${Asg}", {"stat": "Average"}],
+                             ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Alb}", {"stat": "Minimum"}],
+                             ["AWS/ApplicationELB", "UnHealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Alb}", {"stat": "Maximum"}]]}},
+              {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+               "properties": {"title": "Sajtkoll (Lambda): svarstid ms", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                 "metrics": [["Novatrix/SiteCheck", "ResponseTimeMs", "Site", "${Prefix}"],
+                             ["Novatrix/SiteCheck", "Available", "Site", "${Prefix}", {"stat": "Minimum", "yAxis": "right"}]]}},
+              {"type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+               "properties": {"title": "Anrop och 5xx-fel via lastbalanseraren", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Alb}"],
+                             ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${Alb}"]]}},
+              {"type": "alarm", "x": 12, "y": 12, "width": 12, "height": 6,
+               "properties": {"title": "Larm",
+                 "alarms": ["${CpuAlarm.Arn}", "${MemoryAlarm.Arn}", "${DiskAlarm.Arn}",
+                            "${UnhealthyAlarm.Arn}", "${Error5xxAlarm.Arn}", "${SiteDownAlarm.Arn}"]}},
+              {"type": "log", "x": 0, "y": 18, "width": 24, "height": 6,
+               "properties": {"title": "Senaste felraderna från Apache", "region": "${AWS::Region}", "view": "table",
+                 "query": "SOURCE '/${Prefix}/httpd/error' | fields @timestamp, @logStream, @message | sort @timestamp desc | limit 20"}}
+            ]
+          }
+        - Asg: !ImportValue {"Fn::Sub": "${Prefix}-asg-name"}
+          Alb: !ImportValue {"Fn::Sub": "${Prefix}-alb-fullname"}
+          Tg: !ImportValue {"Fn::Sub": "${Prefix}-tg-fullname"}
+
+Outputs:
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DashboardUrl:
+    Description: Open the dashboard
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${Prefix}-oversikt"
+  SiteCheckFunction:
+    Value: !Ref SiteCheckFunction
