@@ -112,6 +112,14 @@ lasttest.sh kördes på båda servrarna. AlarmHigh ökade gruppen från 2 till 3
 
 ### Kostnad (AWS Pricing Calculator, eu-north-1, On-Demand, utan Free Tier)
 | | Normal last (2 servrar) | Utskalat (4 servrar) |
+|---|---|---|
+| EC2 t3.micro | 17,11 USD | 34,22 USD |
+| Application Load Balancer | 17,49 USD | 17,49 USD |
+| RDS MariaDB db.t3.micro, Single-AZ, 20 GB | 33,06 USD | 33,06 USD |
+| EFS 1 GB | 0,30 USD | 0,30 USD |
+| **Per månad** | **67,96 USD** | **85,07 USD** |
+
+Skalningen påverkar bara EC2-delen, så kostnaden ökar ungefär 25 % vid full last. Med Savings Plans eller reserverade instanser skulle EC2 och RDS bli upp till cirka 60–70 % billigare för en fast baslast.
 
 ## Uppgift 7 (v48) – Monitorering och cloud native
 
@@ -145,11 +153,3 @@ Apache-loggarna från alla servrar samlas i `/novatrix46/httpd/access` och `/nov
 Sajtkollen körs serverless: en Lambda-funktion (Python 3.12) startas av EventBridge var femte minut, laddar sajten via lastbalanseraren och skickar `Available` och `ResponseTimeMs` till CloudWatch. Det kostar nästan ingenting och kräver ingen server.
 
 Nästa steg för Novatrix vore att köra WordPress som container i ECS på Fargate bakom samma ALB. Då försvinner drift av operativsystem och AMI, skalningen sker per container i stället för per server, och samma image används i test och produktion. Databasen kan ligga kvar i RDS och filerna i EFS.
-|---|---|---|
-| EC2 t3.micro | 17,11 USD | 34,22 USD |
-| Application Load Balancer | 17,49 USD | 17,49 USD |
-| RDS MariaDB db.t3.micro, Single-AZ, 20 GB | 33,06 USD | 33,06 USD |
-| EFS 1 GB | 0,30 USD | 0,30 USD |
-| **Per månad** | **67,96 USD** | **85,07 USD** |
-
-Skalningen påverkar bara EC2-delen, så kostnaden ökar ungefär 25 % vid full last. Med Savings Plans eller reserverade instanser skulle EC2 och RDS bli upp till cirka 60–70 % billigare för en fast baslast.
