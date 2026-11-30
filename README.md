@@ -26,6 +26,38 @@ WordPress för Novatrix AB med hanterad databas, delad fillagring och backup til
 **Säkerhet**
 - novatrix-sg-db släpper bara in MySQL (3306) från novatrix-sg-web
 - novatrix-sg-efs släpper bara in NFS (2049) från novatrix-sg-web
+- ## Uppgift 7 (v48) – Monitorering och cloud native
+
+Monitoreringen är byggd som kod och bygger vidare på stackarna från v47.
+
+| Fil | Stack | Innehåll |
+|---|---|---|
+| skala.yaml | novatrix46-skala | Uppdaterad: CloudWatch-agenten på varje server (minne, disk, Apache-loggar), konfigurationen i Parameter Store, log groups med 14 dagars lagring, rolling update |
+| overvakning.yaml | novatrix46-overvakning | SNS-topic med e-post, sex larm, dashboard och Lambda-funktionen sajtkoll med EventBridge-schema |
+| logs-insights.txt | – | Frågor för Logs Insights |
+| sajtkoll.py | – | Koden för Lambda-funktionen (finns även inline i overvakning.yaml) |
+
+E-postadressen anges som parameter vid deploy och finns inte i repot.
+
+### Larm
+| Larm | Mätvärde | Tröskel |
+|---|---|---|
+| novatrix46-cpu-hog | CPU, medel i gruppen | > 70 % i 5 min |
+| novatrix46-minne-hogt | Minne (CloudWatch-agenten) | > 80 % i 10 min |
+| novatrix46-disk-full | Disk / (CloudWatch-agenten) | > 80 % |
+| novatrix46-ohalsosam-server | Ohälsosamma servrar i target group | > 0 i 3 min |
+| novatrix46-5xx-fel | Serverfel via ALB | > 10 på 5 min |
+| novatrix46-sajten-nere | Sajtkoll från Lambda | Available < 1 i 10 min |
+
+Larmkedjan testades med `aws cloudwatch set-alarm-state`. E-post kom för både ALARM och OK.
+
+### Loggning
+Apache-loggarna från alla servrar samlas i `/novatrix46/httpd/access` och `/novatrix46/httpd/error`, en log stream per server. De söks med Logs Insights, till exempel antal anrop per statuskod eller per server.
+
+### Cloud native
+Sajtkollen körs serverless: en Lambda-funktion (Python 3.12) startas av EventBridge var femte minut, laddar sajten via lastbalanseraren och skickar `Available` och `ResponseTimeMs` till CloudWatch. Det kostar nästan ingenting och kräver ingen server.
+
+Nästa steg för Novatrix vore att köra WordPress som container i ECS på Fargate bakom samma ALB. Då försvinner drift av operativsystem och AMI, skalningen sker per container i stället för per server, och samma image används i test och produktion. Databasen kan ligga kvar i RDS och filerna i EFS.
 - RDS kräver krypterad anslutning (require_secure_transport), WordPress ansluter med SSL
 - IAM-rollen ec2-novatrix-s3-read har fått en inline policy (novatrix-backup-write) som bara tillåter s3:PutObject på backups/* – least privilege
 - Databaslösenordet ligger i /root/.my.cnf (chmod 600), inte i skriptet
